@@ -1,0 +1,5 @@
+streamlit
+pandas
+cryptography
+qrcode[pil]
+opencv-python-headless
