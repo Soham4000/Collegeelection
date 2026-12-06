@@ -886,7 +886,7 @@ def admin_panel():
             if smtp_configured():
                 st.caption("Codes are emailed to the address in each voter's record. "
                            "Add emails in the voter CSV (column: email) or under Voters > Help a voter.")
-                test_to = st.text_input("Send a test email to (checks your email setup)", key="smtp_test_to")
+                test_to = st.text_input( key="smtp_test_to")
                 if st.button("Send test email", disabled=not test_to.strip()):
                     try:
                         send_code_email(test_to.strip(), "TEST (ignore this email)")
