@@ -25,6 +25,11 @@ All are optional for a local demo and MUST be changed for real use:
   VOTING_DB               path of the SQLite file          (default college_voting.db)
   VOTING_APP_SECRET       extra secret mixed into receipt encryption keys
   VOTING_ADMIN_PASSWORD   officer password
+  VOTING_SMTP_USER        sender email account for one-time codes (e.g. a Gmail address)
+  VOTING_SMTP_PASSWORD    its app password (not the normal login password)
+  VOTING_SMTP_HOST        default smtp.gmail.com
+  VOTING_SMTP_PORT        default 587
+  VOTING_SMTP_FROM        optional "From" address (default: the SMTP user)
 """
 import base64
 import hashlib
@@ -34,11 +39,13 @@ import io
 import json
 import os
 import secrets
+import smtplib
 import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from email.message import EmailMessage
 
 import pandas as pd
 import streamlit as st
@@ -84,7 +91,8 @@ CREATE TABLE IF NOT EXISTS voters(
     qr_active       INTEGER NOT NULL DEFAULT 1,    -- ballot still unused (set to 0 after voting)
     pin_salt        TEXT NOT NULL,
     pin_hash        TEXT NOT NULL,
-    failed_attempts INTEGER NOT NULL DEFAULT 0
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    email           TEXT
 );
 
 CREATE TABLE IF NOT EXISTS candidates(
@@ -143,6 +151,9 @@ def db():
 def init_db():
     with db() as con:
         con.executescript(SCHEMA)
+        cols = [r["name"] for r in con.execute("PRAGMA table_info(voters)")]
+        if "email" not in cols:                       # older database: add the column
+            con.execute("ALTER TABLE voters ADD COLUMN email TEXT")
         for k, v in DEFAULT_SETTINGS.items():
             con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
 
@@ -173,6 +184,14 @@ def set_setting(key, value):
 def get_app_url():
     """The address put into the QR code. VOTING_APP_URL (env or secrets) wins over the saved setting."""
     return (cfg("VOTING_APP_URL") or get_setting("app_url")).strip().rstrip("/")
+
+
+def pin_delivery():
+    """How voters get their PIN on Page 2: popup (demo), email, or officer (PIN sheet)."""
+    v = get_setting("pin_delivery")
+    if v in ("popup", "email", "officer"):
+        return v
+    return "popup" if get_setting("pin_popup") == "on" else "officer"
 
 
 def audit(event, actor="", detail=""):
@@ -411,6 +430,64 @@ def issue_popup_pin(voter_id):
     return pin
 
 
+OTP_VALID_SECONDS = 600        # an emailed code works for 10 minutes
+OTP_COOLDOWN_SECONDS = 60      # one new code per minute per voter
+
+
+def smtp_configured():
+    return bool(cfg("VOTING_SMTP_USER") and cfg("VOTING_SMTP_PASSWORD"))
+
+
+def mask_email(addr):
+    name, _, domain = (addr or "").partition("@")
+    return f"{name[:1]}***@{domain}" if domain else "your email"
+
+
+def send_code_email(to_addr, code):
+    msg = EmailMessage()
+    msg["Subject"] = "Your voting code"
+    msg["From"] = cfg("VOTING_SMTP_FROM") or cfg("VOTING_SMTP_USER")
+    msg["To"] = to_addr
+    msg.set_content(
+        f"Your one-time voting code for {get_setting('election_name')} is: {code}\n\n"
+        "It works for one vote and expires in 10 minutes. If you did not ask for it, ignore this email.")
+    with smtplib.SMTP(cfg("VOTING_SMTP_HOST", "smtp.gmail.com"), int(cfg("VOTING_SMTP_PORT", "587")),
+                      timeout=20) as server:
+        server.starttls()
+        server.login(cfg("VOTING_SMTP_USER"), cfg("VOTING_SMTP_PASSWORD"))
+        server.send_message(msg)
+
+
+def issue_email_code(v):
+    """Email a fresh 6-digit code to the address on the voter list. Returns (ok, message)."""
+    vid = v["voter_id"]
+    if not smtp_configured():
+        return False, "Email sending is not set up. Ask the election officer."
+    if not v["email"]:
+        return False, "No email address is on file for this roll number. Ask the election officer."
+    last = get_setting(f"otp_sent:{vid}")
+    if last and time.time() - float(last) < OTP_COOLDOWN_SECONDS:
+        return False, "A code was sent a moment ago. Check your email, or wait a minute and ask again."
+    code = f"{secrets.randbelow(10**6):06d}"
+    salt = secrets.token_hex(16)
+    try:
+        send_code_email(v["email"], code)             # send first, so a failure keeps the old code valid
+    except Exception:
+        return False, "The email could not be sent. Try again, or ask the election officer."
+    with db() as con:
+        con.execute("UPDATE voters SET pin_salt=?, pin_hash=? WHERE voter_id=? AND has_voted=0",
+                    (salt, hash_pin(code, salt), vid))
+    set_setting(f"otp_sent:{vid}", str(time.time()))
+    set_setting(f"otp_exp:{vid}", str(time.time() + OTP_VALID_SECONDS))
+    audit("OTP_EMAILED", vid)
+    return True, f"Code sent to {mask_email(v['email'])}. It is valid for 10 minutes."
+
+
+def otp_valid(voter_id):
+    exp = get_setting(f"otp_exp:{voter_id}")
+    return bool(exp) and time.time() < float(exp)
+
+
 def _pin_popup_body(roll, pin):
     st.write(f"PIN for **{roll}**")
     st.markdown(
@@ -437,6 +514,8 @@ def login_attempt(roll, pin):
         st.error("Roll number or PIN is incorrect.")
     elif pin_unavailable_reason(v):
         st.error(pin_unavailable_reason(v))
+    elif pin_delivery() == "email" and not otp_valid(v["voter_id"]):
+        st.error("Request a code first: click Email me a code. Codes expire after 10 minutes.")
     elif not check_pin(v, pin):
         st.error("Roll number or PIN is incorrect.")
     else:
@@ -448,9 +527,13 @@ def login_attempt(roll, pin):
 
 
 def page_verify():
-    popup_mode = get_setting("pin_popup") == "on"
+    mode = pin_delivery()
+    popup_mode = mode in ("popup", "email")       # both show a roll number box with a button under it
     st.markdown("### Page 2 · PIN verification")
-    if popup_mode:
+    if mode == "email":
+        st.caption("Enter your roll number and click Email me a code. A one-time code is sent to the email "
+                   "address on the college list. Type it below to continue. Each code works for one vote only.")
+    elif mode == "popup":
         st.caption("Enter your roll number and click Get PIN. Your one-time PIN appears in a pop-up. "
                    "Type it below to continue. Each PIN works for one vote only.")
     else:
@@ -464,12 +547,15 @@ def page_verify():
 
     if popup_mode:
         roll = st.text_input("Roll number", value=pf_roll, placeholder="CSE23-041", key=f"verify_roll_{n}")
-        if st.button("Get PIN"):
+        if st.button("Email me a code" if mode == "email" else "Get PIN"):
             v = voter_by_id(roll.strip())
             if not v:
                 st.error("Roll number not found.")
             elif pin_unavailable_reason(v):
                 st.error(pin_unavailable_reason(v))
+            elif mode == "email":
+                ok, msg = issue_email_code(v)
+                (st.success if ok else st.error)(msg)
             else:
                 show_pin_dialog(v["voter_id"], issue_popup_pin(v["voter_id"]))
         pin = st.text_input("Voter PIN", value=pf_pin, type="password", key=f"verify_pin_{n}")
@@ -649,8 +735,9 @@ def import_voters(df):
             if con.execute("SELECT 1 FROM voters WHERE voter_id=?", (vid,)).fetchone():
                 continue
             pin, salt, ph = new_pin_record()
-            con.execute("INSERT INTO voters(voter_id,voter_name,department,year,pin_salt,pin_hash) VALUES(?,?,?,?,?,?)",
-                        (vid, name, str(r.department).strip(), str(r.year).strip(), salt, ph))
+            email = str(getattr(r, "email", "") or "").strip()
+            con.execute("INSERT INTO voters(voter_id,voter_name,department,year,pin_salt,pin_hash,email) VALUES(?,?,?,?,?,?,?)",
+                        (vid, name, str(r.department).strip(), str(r.year).strip(), salt, ph, email))
             creds.append({"voter_id": vid, "voter_name": name, "pin": pin})
         con.execute("COMMIT")
     return pd.DataFrame(creds), ""
@@ -678,15 +765,26 @@ def admin_panel():
     # ---- Election ---------------------------------------------------------
     with t_elec:
         st.write(f"**Status:** {status}")
-        popup_on = get_setting("pin_popup") == "on"
-        popup_new = st.toggle("Show the PIN in a pop-up on Page 2 (demo mode)", value=popup_on)
-        if popup_new != popup_on:
-            set_setting("pin_popup", "on" if popup_new else "off")
-            audit("PIN_POPUP_MODE", "officer", "on" if popup_new else "off")
+        delivery_options = {"popup": "Pop-up on screen (demo)",
+                            "email": "Email a code to the student",
+                            "officer": "PIN sheet from the officer"}
+        delivery_now = pin_delivery()
+        delivery_new = st.radio("How voters get their PIN on Page 2", list(delivery_options),
+                                index=list(delivery_options).index(delivery_now),
+                                format_func=delivery_options.get, horizontal=True)
+        if delivery_new != delivery_now:
+            set_setting("pin_delivery", delivery_new)
+            audit("PIN_DELIVERY_MODE", "officer", delivery_new)
             st.rerun()
-        if popup_new:
+        if delivery_new == "popup":
             st.warning("Demo mode: anyone who types a student's roll number gets that student's PIN and can vote "
-                       "as them. Turn this off for a real election and hand out PINs privately instead.")
+                       "as them. Use Email a code for a real check.")
+        if delivery_new == "email":
+            if smtp_configured():
+                st.caption("Codes are emailed to the address in each voter's record. "
+                           "Add emails in the voter CSV (column: email) or under Voters > Help a voter.")
+            else:
+                st.error("Email is not set up. Add VOTING_SMTP_USER and VOTING_SMTP_PASSWORD in your secrets.")
         with st.form("election_form"):
             name = st.text_input("Election name", get_setting("election_name"))
             post = st.text_input("Post", get_setting("post"))
@@ -754,7 +852,7 @@ def admin_panel():
             st.warning("The voter list is locked because votes have been cast or polling is closed.")
         else:
             st.markdown("##### Import voter list (CSV)")
-            st.caption("Columns: voter_id, voter_name, department, year")
+            st.caption("Columns: voter_id, voter_name, department, year, email (email is needed for email codes)")
             up = st.file_uploader("Voter CSV", type="csv")
             if up and st.button("Import voters"):
                 creds, err = import_voters(pd.read_csv(up, dtype=str).fillna(""))
@@ -798,6 +896,13 @@ def admin_panel():
             ids = [r["voter_id"] for r in con.execute("SELECT voter_id FROM voters ORDER BY voter_id")]
         if ids:
             sel = st.selectbox("Voter", ids)
+            cur = voter_by_id(sel)
+            new_email = st.text_input("Email for this voter", value=(cur["email"] or ""), key=f"email_{sel}")
+            if st.button("Save email"):
+                with db() as con:
+                    con.execute("UPDATE voters SET email=? WHERE voter_id=?", (new_email.strip(), sel))
+                audit("VOTER_EMAIL_SET", "officer", sel)
+                st.success("Email saved.")
             if st.session_state.reset_notice:
                 st.success(st.session_state.reset_notice + "  ·  It has been filled in on Page 2 in this browser "
                            "(valid for 2 minutes). Tell the student their new PIN so they can open their receipt later.")
@@ -817,6 +922,7 @@ def admin_panel():
                         con.execute("UPDATE voters SET pin_salt=?, pin_hash=?, failed_attempts=0 WHERE voter_id=?",
                                     (salt, ph, sel))
                     audit("PIN_RESET", "officer", sel)
+                    set_setting(f"otp_exp:{sel}", str(time.time() + OTP_VALID_SECONDS))
                     st.session_state.prefill = {"roll": sel, "pin": pin, "expires": time.time() + 120}
                     st.session_state.verify_n += 1
                     st.session_state.reset_notice = f"New PIN for {sel}: {pin}"
