@@ -198,7 +198,7 @@ def get_app_url():
 
 
 def pin_delivery():
-    """How voters get their PIN on Page 2: popup (demo), email, sms, or officer (PIN sheet)."""
+    """How voters get their PIN on Page 2: popup , email, sms, or officer (PIN sheet)."""
     v = get_setting("pin_delivery")
     if v in ("popup", "email", "officer"):
         return v
@@ -867,7 +867,7 @@ def admin_panel():
     # ---- Election ---------------------------------------------------------
     with t_elec:
         st.write(f"**Status:** {status}")
-        delivery_options = {"popup": "Pop-up on screen (demo)",
+        delivery_options = {"popup": "Pop-up on screen ",
                             "email": "Email a code to the student",
                             "officer": "PIN sheet from the officer"}
 
