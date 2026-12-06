@@ -202,6 +202,9 @@ def pin_delivery():
     v = get_setting("pin_delivery")
     if v in ("popup", "email", "officer"):
         return v
+    d = cfg("VOTING_PIN_DELIVERY").strip().lower()        # optional default from secrets, survives a database reset
+    if d in ("popup", "email", "officer"):
+        return d
     return "popup" if get_setting("pin_popup") == "on" else "officer"
 
 
@@ -871,16 +874,20 @@ def admin_panel():
                             "email": "Email a code to the student",
                             "officer": "PIN sheet from the officer"}
 
-        def _save_delivery():                      # runs once, when the officer picks a different option
-            choice = st.session_state["pin_delivery_choice"]
-            if choice in delivery_options:
-                set_setting("pin_delivery", choice)
-                audit("PIN_DELIVERY_MODE", "officer", choice)
-
-        st.session_state["pin_delivery_choice"] = pin_delivery()      # always start from the saved setting
+        saved_mode = pin_delivery()                # what voters are using right now
+        if st.session_state.get("pin_delivery_choice") not in delivery_options:
+            st.session_state["pin_delivery_choice"] = saved_mode
         delivery_new = st.radio("How voters get their PIN on Page 2", list(delivery_options),
-                                format_func=delivery_options.get, key="pin_delivery_choice",
-                                on_change=_save_delivery)
+                                format_func=delivery_options.get, key="pin_delivery_choice")
+        if delivery_new != saved_mode:
+            st.warning("Not saved yet. Voters are still using: " + delivery_options[saved_mode] + ". Click Save to apply.")
+        if st.button("Save", key="save_delivery", type="primary", disabled=(delivery_new == saved_mode)):
+            set_setting("pin_delivery", delivery_new)
+            audit("PIN_DELIVERY_MODE", "officer", delivery_new)
+            st.toast("Saved: " + delivery_options[delivery_new])
+            st.rerun()
+        if delivery_new == saved_mode:
+            st.caption("Saved setting: " + delivery_options[saved_mode] + ". It stays until you change it and click Save.")
         if delivery_new == "popup":
             st.warning("Demo mode: anyone who types a student's roll number gets that student's PIN and can vote "
                        "as them. Use Email a code for a real check.")
