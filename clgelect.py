@@ -200,7 +200,7 @@ def get_app_url():
 def pin_delivery():
     """How voters get their PIN on Page 2: popup (demo), email, sms, or officer (PIN sheet)."""
     v = get_setting("pin_delivery")
-    if v in ("popup", "email", "sms", "officer"):
+    if v in ("popup", "email", "officer"):
         return v
     return "popup" if get_setting("pin_popup") == "on" else "officer"
 
@@ -867,21 +867,20 @@ def admin_panel():
     # ---- Election ---------------------------------------------------------
     with t_elec:
         st.write(f"**Status:** {status}")
-        delivery_options = {"popup": "Pop-up (demo)",
-                            "email": "Email code",
-                            "sms": "SMS code",
-                            "officer": "Officer PIN sheet"}
-        delivery_now = pin_delivery()
-        st.markdown("**How voters get their PIN on Page 2**")
-        for col, (key, label) in zip(st.columns(len(delivery_options)), delivery_options.items()):
-            if col.button(label, key=f"delivery_{key}", use_container_width=True,
-                          type="primary" if key == delivery_now else "secondary",
-                          disabled=(key == delivery_now)):
-                set_setting("pin_delivery", key)
-                audit("PIN_DELIVERY_MODE", "officer", key)
-                st.rerun()
-        st.caption(f"Current mode: {delivery_options[delivery_now]}")
-        delivery_new = delivery_now
+        delivery_options = {"popup": "Pop-up on screen (demo)",
+                            "email": "Email a code to the student",
+                            "officer": "PIN sheet from the officer"}
+
+        def _save_delivery():                      # runs once, when the officer picks a different option
+            choice = st.session_state["pin_delivery_choice"]
+            if choice in delivery_options:
+                set_setting("pin_delivery", choice)
+                audit("PIN_DELIVERY_MODE", "officer", choice)
+
+        st.session_state["pin_delivery_choice"] = pin_delivery()      # always start from the saved setting
+        delivery_new = st.selectbox("How voters get their PIN on Page 2", list(delivery_options),
+                                    format_func=delivery_options.get, key="pin_delivery_choice",
+                                    on_change=_save_delivery)
         if delivery_new == "popup":
             st.warning("Demo mode: anyone who types a student's roll number gets that student's PIN and can vote "
                        "as them. Use Email a code for a real check.")
@@ -898,20 +897,6 @@ def admin_panel():
                         st.error(f"Sending failed: {type(e).__name__}: {e}")
             else:
                 st.error("Email is not set up. Add VOTING_BREVO_API_KEY and VOTING_EMAIL_FROM (or the SMTP settings) in your secrets.")
-        if delivery_new == "sms":
-            if sms_configured():
-                st.caption("Codes are sent by SMS to the mobile number in each voter's record. "
-                           "Add numbers in the voter CSV (column: phone) or under Voters > Help a voter.")
-                test_phone = st.text_input("Send a test SMS to (checks your SMS setup)", key="sms_test_to")
-                if st.button("Send test SMS", disabled=not test_phone.strip()):
-                    try:
-                        send_code_sms(test_phone.strip(), "123456")
-                        st.success("Test SMS sent. It can take up to a minute to arrive.")
-                    except Exception as e:
-                        st.error(f"Sending failed: {type(e).__name__}: {e}")
-            else:
-                st.error("SMS is not set up. Add VOTING_SMS_API_KEY, VOTING_SMS_SENDER_ID and "
-                         "VOTING_SMS_TEMPLATE_ID in your secrets.")
         with st.form("election_form"):
             name = st.text_input("Election name", get_setting("election_name"))
             post = st.text_input("Post", get_setting("post"))
