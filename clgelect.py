@@ -198,7 +198,7 @@ def get_app_url():
 
 
 def pin_delivery():
-    """How voters get their PIN on Page 2: popup , email, sms, or officer (PIN sheet)."""
+    """How voters get their PIN on Page 2: popup (demo), email, sms, or officer (PIN sheet)."""
     v = get_setting("pin_delivery")
     if v in ("popup", "email", "officer"):
         return v
@@ -631,7 +631,9 @@ def page_verify():
     if mode == "email":
         st.caption("Enter your roll number and click Email me a code. A one-time code is sent to the email "
                    "address on the college list. Type it below to continue. Each code works for one vote only.")
-   
+    elif mode == "sms":
+        st.caption("Enter your roll number and click Send SMS code. A one-time code is sent by SMS to the mobile "
+                   "number on the college list. Type it below to continue. Each code works for one vote only.")
     elif mode == "popup":
         st.caption("Enter your roll number and click Get PIN. Your one-time PIN appears in a pop-up. "
                    "Type it below to continue. Each PIN works for one vote only.")
@@ -865,7 +867,7 @@ def admin_panel():
     # ---- Election ---------------------------------------------------------
     with t_elec:
         st.write(f"**Status:** {status}")
-        delivery_options = {"popup": "Pop-up on screen ",
+        delivery_options = {"popup": "Pop-up on screen (demo)",
                             "email": "Email a code to the student",
                             "officer": "PIN sheet from the officer"}
 
@@ -886,7 +888,7 @@ def admin_panel():
             if smtp_configured():
                 st.caption("Codes are emailed to the address in each voter's record. "
                            "Add emails in the voter CSV (column: email) or under Voters > Help a voter.")
-                
+                test_to = st.text_input("Send a test email to (checks your email setup)", key="smtp_test_to")
                 if st.button("Send test email", disabled=not test_to.strip()):
                     try:
                         send_code_email(test_to.strip(), "TEST (ignore this email)")
