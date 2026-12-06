@@ -170,6 +170,11 @@ def set_setting(key, value):
         con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (key, value))
 
 
+def get_app_url():
+    """The address put into the QR code. VOTING_APP_URL (env or secrets) wins over the saved setting."""
+    return (cfg("VOTING_APP_URL") or get_setting("app_url")).strip().rstrip("/")
+
+
 def audit(event, actor="", detail=""):
     with db() as con:
         con.execute("INSERT INTO audit_log(ts,event,actor,detail) VALUES(?,?,?,?)",
@@ -355,7 +360,7 @@ def page_scan():
     """Page 1: a QR code. Scanning it with a phone opens Page 2 (PIN verification)."""
     st.markdown("### Page 1 · Scan to vote")
     st.caption(f"{get_setting('post')} · Open your phone camera and scan the QR code below.")
-    url = get_setting("app_url").rstrip("/") + "/?page=verify"
+    url = get_app_url() + "/?page=verify"
     try:
         png = build_election_qr(url)
         _, mid, _ = st.columns([1, 2, 1])
@@ -767,13 +772,19 @@ def admin_panel():
 
         st.markdown("##### Election QR code")
         st.caption("This QR code is the first screen voters see. Scanning it opens Page 2 (PIN verification) on the student's phone.")
-        app_url = st.text_input("App address students will open", get_setting("app_url"),
+        if cfg("VOTING_APP_URL"):
+            st.info("The address is set by the VOTING_APP_URL setting, which overrides the box below. "
+                    "Change that setting to change the QR code.")
+        app_url = st.text_input("App address students will open", get_app_url(),
                                 help="Use an address phones can reach, such as http://192.168.1.20:8501 on the "
                                      "college Wi-Fi, or your deployed URL. 'localhost' only works on this computer.")
         if st.button("Save address") and app_url.strip():
             set_setting("app_url", app_url.strip())
             audit("APP_URL_SAVED", "officer", app_url.strip())
             st.success("Saved. The start screen now shows the updated QR code.")
+        if "localhost" in app_url or "127.0.0.1" in app_url:
+            st.error("This address only works on this computer. Phones will show a connection error. "
+                     "Enter your deployed URL (for example https://your-app.streamlit.app).")
         if app_url.strip():
             try:
                 png = build_election_qr(app_url.strip().rstrip("/") + "/?page=verify")
@@ -840,8 +851,22 @@ def admin_panel():
                         except sqlite3.IntegrityError:
                             st.error("That candidate ID already exists.")
         else:
-            st.warning("Candidates are locked because votes have been cast or polling is closed. "
-                       "To change them, use Election tab > Start over for testing (this deletes all votes).")
+            st.warning("Candidates are locked because votes have been cast or polling is closed.")
+            st.markdown("##### Unlock candidates (testing only)")
+            st.caption("This deletes every vote and private receipt and returns the election to Draft. "
+                       "Voters, PINs and candidates are kept, and every student can vote again.")
+            cand_confirm = st.text_input("Type RESET to confirm", key="cand_reset_confirm")
+            if st.button("Reset election and unlock candidates", disabled=cand_confirm.strip() != "RESET"):
+                with db() as con:
+                    con.execute("BEGIN IMMEDIATE")
+                    con.execute("DELETE FROM anonymous_votes")
+                    con.execute("DELETE FROM private_receipts")
+                    con.execute("UPDATE voters SET has_voted=0, qr_active=1, failed_attempts=0")
+                    con.execute("COMMIT")
+                set_setting("status", "Draft")
+                set_setting("election_id", "")
+                audit("ELECTION_RESET", "officer", "from Candidates tab")
+                st.rerun()
         with db() as con:
             rows = con.execute("SELECT * FROM candidates ORDER BY candidate_id").fetchall()
         for c in rows:
