@@ -451,11 +451,31 @@ def send_code_email(to_addr, code):
     msg.set_content(
         f"Your one-time voting code for {get_setting('election_name')} is: {code}\n\n"
         "It works for one vote and expires in 10 minutes. If you did not ask for it, ignore this email.")
-    with smtplib.SMTP(cfg("VOTING_SMTP_HOST", "smtp.gmail.com"), int(cfg("VOTING_SMTP_PORT", "587")),
-                      timeout=20) as server:
-        server.starttls()
-        server.login(cfg("VOTING_SMTP_USER").strip(), cfg("VOTING_SMTP_PASSWORD").replace(" ", "").strip())
-        server.send_message(msg)
+    host = cfg("VOTING_SMTP_HOST", "smtp.gmail.com").strip()
+    port = int(cfg("VOTING_SMTP_PORT", "587"))
+    user = cfg("VOTING_SMTP_USER").strip()
+    password = cfg("VOTING_SMTP_PASSWORD").replace(" ", "").strip()
+
+    def send_starttls(p):                               # port 587: plain connection upgraded to TLS
+        with smtplib.SMTP(host, p, timeout=20) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(user, password)
+            server.send_message(msg)
+
+    def send_ssl(p):                                    # port 465: encrypted from the start
+        with smtplib.SMTP_SSL(host, p, timeout=20) as server:
+            server.login(user, password)
+            server.send_message(msg)
+
+    if port == 465:
+        send_ssl(465)
+        return
+    try:
+        send_starttls(port)
+    except (smtplib.SMTPServerDisconnected, ConnectionError, TimeoutError, OSError):
+        send_ssl(465)                                   # some networks only let the 465 route through
 
 
 def issue_email_code(v):
