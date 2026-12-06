@@ -34,7 +34,7 @@ All are optional for a local demo and MUST be changed for real use:
   VOTING_EMAIL_FROM       the verified sender address in Brevo
   VOTING_SMS_API_KEY      Fast2SMS authorization key (SMS codes to mobile numbers)
   VOTING_SMS_SENDER_ID    your DLT-approved sender ID (6 letters)
-  VOTING_SMS_TEMPLATE_ID  your DLT-approved OTP template ID (the template has one variable: the code)
+  VOTING_SMS_TEMPLATE_ID  the Message ID of your approved OTP template, from Fast2SMS DLT Manager (not the 19-digit DLT Template ID)
 """
 import base64
 import hashlib
@@ -470,15 +470,16 @@ def send_code_sms(phone, code):
     number = normalize_phone(phone)
     if not number:
         raise ValueError("invalid mobile number")
-    params = urllib.parse.urlencode({
+    payload = json.dumps({
         "route": "dlt",
         "sender_id": cfg("VOTING_SMS_SENDER_ID").strip(),
-        "message": cfg("VOTING_SMS_TEMPLATE_ID").strip(),
+        "message": cfg("VOTING_SMS_TEMPLATE_ID").strip(),     # the Message ID shown in Fast2SMS DLT Manager
         "variables_values": code,
         "numbers": number,
-    })
-    req = urllib.request.Request("https://www.fast2sms.com/dev/bulkV2?" + params,
-                                 headers={"Authorization": cfg("VOTING_SMS_API_KEY").strip(),
+    }).encode()
+    req = urllib.request.Request("https://www.fast2sms.com/dev/bulkV2", data=payload, method="POST",
+                                 headers={"authorization": cfg("VOTING_SMS_API_KEY").strip(),
+                                          "Content-Type": "application/json",
                                           "User-Agent": "college-voting-app"})
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
