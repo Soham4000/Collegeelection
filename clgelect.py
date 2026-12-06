@@ -454,7 +454,7 @@ def send_code_email(to_addr, code):
     with smtplib.SMTP(cfg("VOTING_SMTP_HOST", "smtp.gmail.com"), int(cfg("VOTING_SMTP_PORT", "587")),
                       timeout=20) as server:
         server.starttls()
-        server.login(cfg("VOTING_SMTP_USER"), cfg("VOTING_SMTP_PASSWORD"))
+        server.login(cfg("VOTING_SMTP_USER").strip(), cfg("VOTING_SMTP_PASSWORD").replace(" ", "").strip())
         server.send_message(msg)
 
 
@@ -472,7 +472,8 @@ def issue_email_code(v):
     salt = secrets.token_hex(16)
     try:
         send_code_email(v["email"], code)             # send first, so a failure keeps the old code valid
-    except Exception:
+    except Exception as e:
+        audit("OTP_EMAIL_FAILED", vid, f"{type(e).__name__}: {str(e)[:150]}")
         return False, "The email could not be sent. Try again, or ask the election officer."
     with db() as con:
         con.execute("UPDATE voters SET pin_salt=?, pin_hash=? WHERE voter_id=? AND has_voted=0",
@@ -768,17 +769,17 @@ def admin_panel():
         delivery_options = {"popup": "Pop-up on screen (demo)",
                             "email": "Email a code to the student",
                             "officer": "PIN sheet from the officer"}
-
-        def _save_delivery():                      # runs once, when the officer clicks a different option
-            choice = st.session_state["pin_delivery_choice"]
-            set_setting("pin_delivery", choice)
-            audit("PIN_DELIVERY_MODE", "officer", choice)
-
-        if st.session_state.get("pin_delivery_choice") not in delivery_options:
-            st.session_state["pin_delivery_choice"] = pin_delivery()
-        delivery_new = st.radio("How voters get their PIN on Page 2", list(delivery_options),
-                                format_func=delivery_options.get, key="pin_delivery_choice",
-                                on_change=_save_delivery)
+        delivery_now = pin_delivery()
+        st.markdown("**How voters get their PIN on Page 2**")
+        for col, (key, label) in zip(st.columns(len(delivery_options)), delivery_options.items()):
+            if col.button(label, key=f"delivery_{key}", use_container_width=True,
+                          type="primary" if key == delivery_now else "secondary",
+                          disabled=(key == delivery_now)):
+                set_setting("pin_delivery", key)
+                audit("PIN_DELIVERY_MODE", "officer", key)
+                st.rerun()
+        st.caption(f"Current mode: {delivery_options[delivery_now]}")
+        delivery_new = delivery_now
         if delivery_new == "popup":
             st.warning("Demo mode: anyone who types a student's roll number gets that student's PIN and can vote "
                        "as them. Use Email a code for a real check.")
@@ -786,6 +787,13 @@ def admin_panel():
             if smtp_configured():
                 st.caption("Codes are emailed to the address in each voter's record. "
                            "Add emails in the voter CSV (column: email) or under Voters > Help a voter.")
+                test_to = st.text_input("Send a test email to (checks your email setup)", key="smtp_test_to")
+                if st.button("Send test email", disabled=not test_to.strip()):
+                    try:
+                        send_code_email(test_to.strip(), "TEST (ignore this email)")
+                        st.success("Test email sent. Check the inbox and the spam folder.")
+                    except Exception as e:
+                        st.error(f"Sending failed: {type(e).__name__}: {e}")
             else:
                 st.error("Email is not set up. Add VOTING_SMTP_USER and VOTING_SMTP_PASSWORD in your secrets.")
         with st.form("election_form"):
