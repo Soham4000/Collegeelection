@@ -768,14 +768,17 @@ def admin_panel():
         delivery_options = {"popup": "Pop-up on screen (demo)",
                             "email": "Email a code to the student",
                             "officer": "PIN sheet from the officer"}
-        delivery_now = pin_delivery()
+
+        def _save_delivery():                      # runs once, when the officer clicks a different option
+            choice = st.session_state["pin_delivery_choice"]
+            set_setting("pin_delivery", choice)
+            audit("PIN_DELIVERY_MODE", "officer", choice)
+
+        if st.session_state.get("pin_delivery_choice") not in delivery_options:
+            st.session_state["pin_delivery_choice"] = pin_delivery()
         delivery_new = st.radio("How voters get their PIN on Page 2", list(delivery_options),
-                                index=list(delivery_options).index(delivery_now),
-                                format_func=delivery_options.get, horizontal=True)
-        if delivery_new != delivery_now:
-            set_setting("pin_delivery", delivery_new)
-            audit("PIN_DELIVERY_MODE", "officer", delivery_new)
-            st.rerun()
+                                format_func=delivery_options.get, key="pin_delivery_choice",
+                                on_change=_save_delivery)
         if delivery_new == "popup":
             st.warning("Demo mode: anyone who types a student's roll number gets that student's PIN and can vote "
                        "as them. Use Email a code for a real check.")
