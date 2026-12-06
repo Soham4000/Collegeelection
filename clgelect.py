@@ -67,7 +67,7 @@ def cfg(name, default=""):
 
 DB_PATH = cfg("VOTING_DB", "college_voting.db")
 APP_SECRET = cfg("VOTING_APP_SECRET", "change-me-in-production")
-ADMIN_PASSWORD_SECRET = cfg("VOTING_ADMIN_PASSWORD", "admin123")
+ADMIN_PASSWORD_SECRET = cfg("VOTING_ADMIN_PASSWORD")
 
 MAX_PIN_ATTEMPTS = 5           # then the voter is locked until the officer resets
 PBKDF2_ROUNDS = 200_000
