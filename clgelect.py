@@ -631,9 +631,7 @@ def page_verify():
     if mode == "email":
         st.caption("Enter your roll number and click Email me a code. A one-time code is sent to the email "
                    "address on the college list. Type it below to continue. Each code works for one vote only.")
-    elif mode == "sms":
-        st.caption("Enter your roll number and click Send SMS code. A one-time code is sent by SMS to the mobile "
-                   "number on the college list. Type it below to continue. Each code works for one vote only.")
+   
     elif mode == "popup":
         st.caption("Enter your roll number and click Get PIN. Your one-time PIN appears in a pop-up. "
                    "Type it below to continue. Each PIN works for one vote only.")
