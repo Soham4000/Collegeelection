@@ -30,6 +30,11 @@ All are optional for a local demo and MUST be changed for real use:
   VOTING_SMTP_HOST        default smtp.gmail.com
   VOTING_SMTP_PORT        default 587
   VOTING_SMTP_FROM        optional "From" address (default: the SMTP user)
+  VOTING_BREVO_API_KEY    send codes through Brevo's web API instead of SMTP (use when SMTP is blocked)
+  VOTING_EMAIL_FROM       the verified sender address in Brevo
+  VOTING_SMS_API_KEY      Fast2SMS authorization key (SMS codes to mobile numbers)
+  VOTING_SMS_SENDER_ID    your DLT-approved sender ID (6 letters)
+  VOTING_SMS_TEMPLATE_ID  your DLT-approved OTP template ID (the template has one variable: the code)
 """
 import base64
 import hashlib
@@ -42,6 +47,9 @@ import secrets
 import smtplib
 import sqlite3
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -92,7 +100,8 @@ CREATE TABLE IF NOT EXISTS voters(
     pin_salt        TEXT NOT NULL,
     pin_hash        TEXT NOT NULL,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
-    email           TEXT
+    email           TEXT,
+    phone           TEXT
 );
 
 CREATE TABLE IF NOT EXISTS candidates(
@@ -154,6 +163,8 @@ def init_db():
         cols = [r["name"] for r in con.execute("PRAGMA table_info(voters)")]
         if "email" not in cols:                       # older database: add the column
             con.execute("ALTER TABLE voters ADD COLUMN email TEXT")
+        if "phone" not in cols:
+            con.execute("ALTER TABLE voters ADD COLUMN phone TEXT")
         for k, v in DEFAULT_SETTINGS.items():
             con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
 
@@ -187,9 +198,9 @@ def get_app_url():
 
 
 def pin_delivery():
-    """How voters get their PIN on Page 2: popup (demo), email, or officer (PIN sheet)."""
+    """How voters get their PIN on Page 2: popup (demo), email, sms, or officer (PIN sheet)."""
     v = get_setting("pin_delivery")
-    if v in ("popup", "email", "officer"):
+    if v in ("popup", "email", "sms", "officer"):
         return v
     return "popup" if get_setting("pin_popup") == "on" else "officer"
 
@@ -435,7 +446,47 @@ OTP_COOLDOWN_SECONDS = 60      # one new code per minute per voter
 
 
 def smtp_configured():
+    if cfg("VOTING_BREVO_API_KEY") and (cfg("VOTING_EMAIL_FROM") or cfg("VOTING_SMTP_FROM") or cfg("VOTING_SMTP_USER")):
+        return True
     return bool(cfg("VOTING_SMTP_USER") and cfg("VOTING_SMTP_PASSWORD"))
+
+
+def normalize_phone(raw):
+    """Keep the last 10 digits of an Indian mobile number (drops +91, spaces, dashes). '' if too short."""
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    return digits[-10:] if len(digits) >= 10 else ""
+
+
+def mask_phone(num):
+    return "******" + num[-4:] if num and len(num) >= 4 else "your mobile number"
+
+
+def sms_configured():
+    return bool(cfg("VOTING_SMS_API_KEY") and cfg("VOTING_SMS_SENDER_ID") and cfg("VOTING_SMS_TEMPLATE_ID"))
+
+
+def send_code_sms(phone, code):
+    """Send the code by SMS through Fast2SMS's DLT route (needs an approved sender ID and OTP template)."""
+    number = normalize_phone(phone)
+    if not number:
+        raise ValueError("invalid mobile number")
+    params = urllib.parse.urlencode({
+        "route": "dlt",
+        "sender_id": cfg("VOTING_SMS_SENDER_ID").strip(),
+        "message": cfg("VOTING_SMS_TEMPLATE_ID").strip(),
+        "variables_values": code,
+        "numbers": number,
+    })
+    req = urllib.request.Request("https://www.fast2sms.com/dev/bulkV2?" + params,
+                                 headers={"Authorization": cfg("VOTING_SMS_API_KEY").strip(),
+                                          "User-Agent": "college-voting-app"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode(errors="replace") or "{}")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"SMS provider rejected the request ({e.code}): {e.read().decode(errors='replace')[:150]}")
+    if not data.get("return"):
+        raise RuntimeError(f"SMS provider said: {str(data.get('message'))[:150]}")
 
 
 def mask_email(addr):
@@ -443,14 +494,35 @@ def mask_email(addr):
     return f"{name[:1]}***@{domain}" if domain else "your email"
 
 
+def _send_via_brevo(api_key, to_addr, subject, body):
+    """Send through Brevo's HTTPS API. Works on hosts that block SMTP ports."""
+    sender = (cfg("VOTING_EMAIL_FROM") or cfg("VOTING_SMTP_FROM") or cfg("VOTING_SMTP_USER")).strip()
+    payload = json.dumps({"sender": {"name": "College Election", "email": sender},
+                          "to": [{"email": to_addr}], "subject": subject, "textContent": body}).encode()
+    req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=payload, method="POST",
+                                 headers={"api-key": api_key, "content-type": "application/json",
+                                          "accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Brevo rejected the request ({e.code}): {e.read().decode(errors='replace')[:150]}")
+
+
 def send_code_email(to_addr, code):
+    subject = "Your voting code"
+    body = (f"Your one-time voting code for {get_setting('election_name')} is: {code}\n\n"
+            "It works for one vote and expires in 10 minutes. If you did not ask for it, ignore this email.")
+    api_key = cfg("VOTING_BREVO_API_KEY").strip()
+    if api_key:
+        _send_via_brevo(api_key, to_addr, subject, body)
+        return
+
     msg = EmailMessage()
-    msg["Subject"] = "Your voting code"
+    msg["Subject"] = subject
     msg["From"] = cfg("VOTING_SMTP_FROM") or cfg("VOTING_SMTP_USER")
     msg["To"] = to_addr
-    msg.set_content(
-        f"Your one-time voting code for {get_setting('election_name')} is: {code}\n\n"
-        "It works for one vote and expires in 10 minutes. If you did not ask for it, ignore this email.")
+    msg.set_content(body)
     host = cfg("VOTING_SMTP_HOST", "smtp.gmail.com").strip()
     port = int(cfg("VOTING_SMTP_PORT", "587"))
     user = cfg("VOTING_SMTP_USER").strip()
@@ -478,30 +550,34 @@ def send_code_email(to_addr, code):
         send_ssl(465)                                   # some networks only let the 465 route through
 
 
-def issue_email_code(v):
-    """Email a fresh 6-digit code to the address on the voter list. Returns (ok, message)."""
+def issue_otp(v, channel):
+    """Send a fresh 6-digit code by 'email' or 'sms' to the contact on the voter list. Returns (ok, message)."""
     vid = v["voter_id"]
-    if not smtp_configured():
-        return False, "Email sending is not set up. Ask the election officer."
-    if not v["email"]:
-        return False, "No email address is on file for this roll number. Ask the election officer."
+    sms = channel == "sms"
+    if not (sms_configured() if sms else smtp_configured()):
+        return False, ("SMS" if sms else "Email") + " sending is not set up. Ask the election officer."
+    dest = normalize_phone(v["phone"]) if sms else v["email"]
+    if not dest:
+        return False, ("No mobile number" if sms else "No email address") + \
+            " is on file for this roll number. Ask the election officer."
     last = get_setting(f"otp_sent:{vid}")
     if last and time.time() - float(last) < OTP_COOLDOWN_SECONDS:
-        return False, "A code was sent a moment ago. Check your email, or wait a minute and ask again."
+        return False, "A code was sent a moment ago. Check your " + ("messages" if sms else "email") + \
+            ", or wait a minute and ask again."
     code = f"{secrets.randbelow(10**6):06d}"
     salt = secrets.token_hex(16)
     try:
-        send_code_email(v["email"], code)             # send first, so a failure keeps the old code valid
+        (send_code_sms if sms else send_code_email)(dest, code)   # send first, so a failure keeps the old code valid
     except Exception as e:
-        audit("OTP_EMAIL_FAILED", vid, f"{type(e).__name__}: {str(e)[:150]}")
-        return False, "The email could not be sent. Try again, or ask the election officer."
+        audit("OTP_SMS_FAILED" if sms else "OTP_EMAIL_FAILED", vid, f"{type(e).__name__}: {str(e)[:150]}")
+        return False, ("The SMS" if sms else "The email") + " could not be sent. Try again, or ask the election officer."
     with db() as con:
         con.execute("UPDATE voters SET pin_salt=?, pin_hash=? WHERE voter_id=? AND has_voted=0",
                     (salt, hash_pin(code, salt), vid))
     set_setting(f"otp_sent:{vid}", str(time.time()))
     set_setting(f"otp_exp:{vid}", str(time.time() + OTP_VALID_SECONDS))
-    audit("OTP_EMAILED", vid)
-    return True, f"Code sent to {mask_email(v['email'])}. It is valid for 10 minutes."
+    audit("OTP_SMS_SENT" if sms else "OTP_EMAILED", vid)
+    return True, f"Code sent to {mask_phone(dest) if sms else mask_email(dest)}. It is valid for 10 minutes."
 
 
 def otp_valid(voter_id):
@@ -535,8 +611,8 @@ def login_attempt(roll, pin):
         st.error("Roll number or PIN is incorrect.")
     elif pin_unavailable_reason(v):
         st.error(pin_unavailable_reason(v))
-    elif pin_delivery() == "email" and not otp_valid(v["voter_id"]):
-        st.error("Request a code first: click Email me a code. Codes expire after 10 minutes.")
+    elif pin_delivery() in ("email", "sms") and not otp_valid(v["voter_id"]):
+        st.error("Request a code first: click the button above to get a code. Codes expire after 10 minutes.")
     elif not check_pin(v, pin):
         st.error("Roll number or PIN is incorrect.")
     else:
@@ -549,11 +625,14 @@ def login_attempt(roll, pin):
 
 def page_verify():
     mode = pin_delivery()
-    popup_mode = mode in ("popup", "email")       # both show a roll number box with a button under it
+    popup_mode = mode in ("popup", "email", "sms")   # these show a roll number box with a button under it
     st.markdown("### Page 2 · PIN verification")
     if mode == "email":
         st.caption("Enter your roll number and click Email me a code. A one-time code is sent to the email "
                    "address on the college list. Type it below to continue. Each code works for one vote only.")
+    elif mode == "sms":
+        st.caption("Enter your roll number and click Send SMS code. A one-time code is sent by SMS to the mobile "
+                   "number on the college list. Type it below to continue. Each code works for one vote only.")
     elif mode == "popup":
         st.caption("Enter your roll number and click Get PIN. Your one-time PIN appears in a pop-up. "
                    "Type it below to continue. Each PIN works for one vote only.")
@@ -568,14 +647,14 @@ def page_verify():
 
     if popup_mode:
         roll = st.text_input("Roll number", value=pf_roll, placeholder="CSE23-041", key=f"verify_roll_{n}")
-        if st.button("Email me a code" if mode == "email" else "Get PIN"):
+        if st.button({"email": "Email me a code", "sms": "Send SMS code"}.get(mode, "Get PIN")):
             v = voter_by_id(roll.strip())
             if not v:
                 st.error("Roll number not found.")
             elif pin_unavailable_reason(v):
                 st.error(pin_unavailable_reason(v))
-            elif mode == "email":
-                ok, msg = issue_email_code(v)
+            elif mode in ("email", "sms"):
+                ok, msg = issue_otp(v, mode)
                 (st.success if ok else st.error)(msg)
             else:
                 show_pin_dialog(v["voter_id"], issue_popup_pin(v["voter_id"]))
@@ -757,8 +836,9 @@ def import_voters(df):
                 continue
             pin, salt, ph = new_pin_record()
             email = str(getattr(r, "email", "") or "").strip()
-            con.execute("INSERT INTO voters(voter_id,voter_name,department,year,pin_salt,pin_hash,email) VALUES(?,?,?,?,?,?,?)",
-                        (vid, name, str(r.department).strip(), str(r.year).strip(), salt, ph, email))
+            phone = normalize_phone(getattr(r, "phone", ""))
+            con.execute("INSERT INTO voters(voter_id,voter_name,department,year,pin_salt,pin_hash,email,phone) VALUES(?,?,?,?,?,?,?,?)",
+                        (vid, name, str(r.department).strip(), str(r.year).strip(), salt, ph, email, phone))
             creds.append({"voter_id": vid, "voter_name": name, "pin": pin})
         con.execute("COMMIT")
     return pd.DataFrame(creds), ""
@@ -786,9 +866,10 @@ def admin_panel():
     # ---- Election ---------------------------------------------------------
     with t_elec:
         st.write(f"**Status:** {status}")
-        delivery_options = {"popup": "Pop-up on screen (demo)",
-                            "email": "Email a code to the student",
-                            "officer": "PIN sheet from the officer"}
+        delivery_options = {"popup": "Pop-up (demo)",
+                            "email": "Email code",
+                            "sms": "SMS code",
+                            "officer": "Officer PIN sheet"}
         delivery_now = pin_delivery()
         st.markdown("**How voters get their PIN on Page 2**")
         for col, (key, label) in zip(st.columns(len(delivery_options)), delivery_options.items()):
@@ -815,7 +896,21 @@ def admin_panel():
                     except Exception as e:
                         st.error(f"Sending failed: {type(e).__name__}: {e}")
             else:
-                st.error("Email is not set up. Add VOTING_SMTP_USER and VOTING_SMTP_PASSWORD in your secrets.")
+                st.error("Email is not set up. Add VOTING_BREVO_API_KEY and VOTING_EMAIL_FROM (or the SMTP settings) in your secrets.")
+        if delivery_new == "sms":
+            if sms_configured():
+                st.caption("Codes are sent by SMS to the mobile number in each voter's record. "
+                           "Add numbers in the voter CSV (column: phone) or under Voters > Help a voter.")
+                test_phone = st.text_input("Send a test SMS to (checks your SMS setup)", key="sms_test_to")
+                if st.button("Send test SMS", disabled=not test_phone.strip()):
+                    try:
+                        send_code_sms(test_phone.strip(), "123456")
+                        st.success("Test SMS sent. It can take up to a minute to arrive.")
+                    except Exception as e:
+                        st.error(f"Sending failed: {type(e).__name__}: {e}")
+            else:
+                st.error("SMS is not set up. Add VOTING_SMS_API_KEY, VOTING_SMS_SENDER_ID and "
+                         "VOTING_SMS_TEMPLATE_ID in your secrets.")
         with st.form("election_form"):
             name = st.text_input("Election name", get_setting("election_name"))
             post = st.text_input("Post", get_setting("post"))
@@ -883,7 +978,7 @@ def admin_panel():
             st.warning("The voter list is locked because votes have been cast or polling is closed.")
         else:
             st.markdown("##### Import voter list (CSV)")
-            st.caption("Columns: voter_id, voter_name, department, year, email (email is needed for email codes)")
+            st.caption("Columns: voter_id, voter_name, department, year, email (for email codes), phone (for SMS codes)")
             up = st.file_uploader("Voter CSV", type="csv")
             if up and st.button("Import voters"):
                 creds, err = import_voters(pd.read_csv(up, dtype=str).fillna(""))
@@ -934,6 +1029,17 @@ def admin_panel():
                     con.execute("UPDATE voters SET email=? WHERE voter_id=?", (new_email.strip(), sel))
                 audit("VOTER_EMAIL_SET", "officer", sel)
                 st.success("Email saved.")
+            new_phone = st.text_input("Mobile number for this voter (10 digits)", value=(cur["phone"] or ""),
+                                      key=f"phone_{sel}")
+            if st.button("Save mobile number"):
+                cleaned = normalize_phone(new_phone)
+                if new_phone.strip() and not cleaned:
+                    st.error("Enter a valid 10-digit mobile number.")
+                else:
+                    with db() as con:
+                        con.execute("UPDATE voters SET phone=? WHERE voter_id=?", (cleaned, sel))
+                    audit("VOTER_PHONE_SET", "officer", sel)
+                    st.success("Mobile number saved.")
             if st.session_state.reset_notice:
                 st.success(st.session_state.reset_notice + "  ·  It has been filled in on Page 2 in this browser "
                            "(valid for 2 minutes). Tell the student their new PIN so they can open their receipt later.")
