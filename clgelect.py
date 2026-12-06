@@ -878,9 +878,9 @@ def admin_panel():
                 audit("PIN_DELIVERY_MODE", "officer", choice)
 
         st.session_state["pin_delivery_choice"] = pin_delivery()      # always start from the saved setting
-        delivery_new = st.selectbox("How voters get their PIN on Page 2", list(delivery_options),
-                                    format_func=delivery_options.get, key="pin_delivery_choice",
-                                    on_change=_save_delivery)
+        delivery_new = st.radio("How voters get their PIN on Page 2", list(delivery_options),
+                                format_func=delivery_options.get, key="pin_delivery_choice",
+                                on_change=_save_delivery)
         if delivery_new == "popup":
             st.warning("Demo mode: anyone who types a student's roll number gets that student's PIN and can vote "
                        "as them. Use Email a code for a real check.")
